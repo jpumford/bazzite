@@ -1,0 +1,98 @@
+name: Follow Bazzite Stable
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: bazzite-stable-build-dispatch
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.repository == 'jpumford/bazzite' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CUSTOM_BRANCH: jpumford-changes
+    steps:
+      - name: Check for an unpublished stable release
+        id: release
+        shell: bash
+        run: |
+          tag=$(gh api repos/ublue-os/bazzite/releases/latest --jq .tag_name)
+          if [[ ! "$tag" =~ ^[0-9]+\.[0-9]{8}(\.[0-9]+)?$ ]]; then
+            echo "::error::Unexpected tag from the Bazzite stable releases API: $tag"
+            exit 1
+          fi
+
+          published_ref="refs/tags/bazzite-published/$tag"
+          marker=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/bazzite-published/$tag" |
+            jq -r --arg ref "$published_ref" 'any(.[]; .ref == $ref)')
+          if [[ "$marker" == true ]]; then
+            echo "Custom image for $tag is already published."
+            exit 0
+          fi
+
+          runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?event=workflow_dispatch&per_page=100" \
+            --jq '.workflow_runs[] | {head_branch, head_sha, status, conclusion, html_url}')
+          published_sha=$(jq -rs --arg prefix "bazzite-build/$tag/" '
+            first(.[] | select(.conclusion == "success" and ((.head_branch // "") | startswith($prefix))) | .head_sha) // empty
+          ' <<< "$runs")
+          if [[ -n "$published_sha" ]]; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              --raw-field "ref=$published_ref" --raw-field "sha=$published_sha" --silent
+            echo "Recorded successful publication of $tag."
+            exit 0
+          fi
+
+          active_run=$(jq -rs --arg custom_branch "$CUSTOM_BRANCH" '
+            first(.[] | select(.status != "completed" and
+              (.head_branch == $custom_branch or ((.head_branch // "") | startswith("bazzite-build/")))) | .html_url) // empty
+          ' <<< "$runs")
+          if [[ -n "$active_run" ]]; then
+            echo "Waiting for a custom image build: $active_run"
+            exit 0
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Check out custom changes
+        if: steps.release.outputs.tag != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.CUSTOM_BRANCH }}
+          fetch-depth: 1
+
+      - name: Prepare the build ref and dispatch Build Bazzite
+        if: steps.release.outputs.tag != ''
+        shell: bash
+        env:
+          UPSTREAM_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          # Generate Release uses the last path component to choose the registry tag.
+          build_branch="bazzite-build/$UPSTREAM_TAG/$(git rev-parse HEAD)-$GITHUB_SHA/stable"
+          existing_ref=$(git ls-remote origin "refs/heads/$build_branch")
+          if [[ -z "$existing_ref" ]]; then
+            # Fetch tags only from upstream, since the fork also creates release tags.
+            git fetch --unshallow --no-tags origin "$CUSTOM_BRANCH" "$GITHUB_SHA"
+            git remote add upstream https://github.com/ublue-os/bazzite.git
+            git fetch --no-tags upstream 'refs/tags/*:refs/tags/*'
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            scripts/rebase-jpumford-changes.sh "$UPSTREAM_TAG"
+
+            # Keep the fork's workflow definitions. The job token cannot publish new ones.
+            git restore --source="$GITHUB_SHA" --staged --worktree -- .github/workflows
+            if ! git diff --cached --quiet; then
+              git commit -m 'Use the fork workflows for the stable build'
+            fi
+            git push origin "HEAD:refs/heads/$build_branch"
+          fi
+
+          gh workflow run build.yml --repo "$GITHUB_REPOSITORY" --ref "$build_branch"
